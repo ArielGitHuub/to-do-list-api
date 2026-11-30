@@ -1,0 +1,109 @@
+# Configurar en GitHub: Settings > Secrets and variables > Actions
+#   Secret   AWS_KEY   -> contenido completo del archivo .pem
+#   Variable EC2_HOST  -> IP pública de la instancia EC2
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  APP_DIR: /home/ubuntu/to-do-list-api
+  JAR_NAME: to-do-list-api-0.0.1-SNAPSHOT.jar
+
+jobs:
+  # Etapa de compilación
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - run: gradle bootJar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: build/libs/*.jar
+          retention-days: 1
+
+  # Etapa de pruebas unitarias
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - run: gradle test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reporte-pruebas
+          path: build/reports/tests/test
+
+  # Etapa de empaquetado: copia el jar a la instancia EC2
+  packing:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-jar
+      - name: Preparar la clave SSH
+        env:
+          AWS_KEY: ${{ secrets.AWS_KEY }}
+        run: |
+          printf '%s\n' "$AWS_KEY" | tr -d '\r' > "$RUNNER_TEMP/key.pem"
+          chmod 600 "$RUNNER_TEMP/key.pem"
+      - name: Copiar la nueva versión a EC2
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+        run: |
+          ssh -o StrictHostKeyChecking=no -i "$RUNNER_TEMP/key.pem" "ubuntu@$EC2_HOST" "mkdir -p $APP_DIR"
+          scp -o StrictHostKeyChecking=no -i "$RUNNER_TEMP/key.pem" "$JAR_NAME" "ubuntu@$EC2_HOST:$APP_DIR/api.jar"
+
+  # Etapa de despliegue: reinicia la aplicación
+  deploy:
+    needs: packing
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: http://${{ vars.EC2_HOST }}:8080/swagger-ui/index.html
+    steps:
+      - name: Preparar la clave SSH
+        env:
+          AWS_KEY: ${{ secrets.AWS_KEY }}
+        run: |
+          printf '%s\n' "$AWS_KEY" | tr -d '\r' > "$RUNNER_TEMP/key.pem"
+          chmod 600 "$RUNNER_TEMP/key.pem"
+      - name: Detener la versión anterior y ejecutar la nueva
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+        run: |
+          # [a]pi.jar evita que pkill se mate a sí mismo
+          ssh -o StrictHostKeyChecking=no -i "$RUNNER_TEMP/key.pem" "ubuntu@$EC2_HOST" "pkill -f '[a]pi.jar' || true; sleep 10"
+          ssh -o StrictHostKeyChecking=no -i "$RUNNER_TEMP/key.pem" "ubuntu@$EC2_HOST" "cd $APP_DIR; nohup java -jar api.jar > app.log 2>&1 < /dev/null &"
+
+  # Etapa de verificación: confirma que la API responde
+  verify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comprobar que la API responde
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+        run: curl --fail --retry 12 --retry-delay 5 --retry-all-errors --max-time 10 "http://$EC2_HOST:8080/api/tasks"

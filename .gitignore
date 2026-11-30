@@ -1,0 +1,11 @@
+.gradle/
+build/
+data/
+.idea/
+.vscode/
+*.iml
+*.log
+
+# Nunca subir la clave de AWS al repositorio
+*.pem
+AWS_KEY
